@@ -1546,7 +1546,16 @@ fn is_hashed_instance_index(name: &str) -> bool {
 
 #[cfg(test)]
 mod area_pack_tests {
-    use super::{accepts_brotli, is_area_pack_name};
+    use super::{accepts_brotli, decompress_area_pack_bytes, is_area_pack_name};
+    use std::io::Write as _;
+
+    fn compress_for_test(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 11, 22);
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap();
+        out
+    }
 
     #[test]
     fn accepts_only_content_addressed_area_pack_filenames() {
@@ -1583,6 +1592,19 @@ mod area_pack_tests {
         ] {
             assert!(!accepts_brotli(rejected), "accepted {rejected:?}");
         }
+    }
+
+    #[test]
+    fn decompresses_a_stored_precompressed_pack() {
+        let raw: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let compressed = compress_for_test(&raw);
+        let decoded = decompress_area_pack_bytes(&compressed).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn rejects_garbage_as_a_precompressed_pack() {
+        assert!(decompress_area_pack_bytes(&[0xde, 0xad, 0xbe, 0xef]).is_err());
     }
 }
 
@@ -1719,6 +1741,11 @@ fn is_area_pack_name(name: &str) -> bool {
 
 /// `GET /dats/world/area-packs/{name}` streams immutable raw DAT area packs,
 /// selecting their precompressed Brotli representation when accepted.
+///
+/// Only the `.br` representation is required: clients that accept Brotli get the
+/// precompressed bytes as-is, legacy raw `.bin` objects are served verbatim while
+/// present, and anything else is brotli-decompressed on the fly so a single copy
+/// of each pack is enough.
 pub async fn area_pack_get(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     let Some(name) = ctx.param("name").map(|value| value.as_str()) else {
         return Response::error("Must specify an area-pack filename.", 400);
@@ -1733,30 +1760,77 @@ pub async fn area_pack_get(req: Request, ctx: RouteContext<()>) -> Result<Respon
     let bucket = ctx.bucket("EXTRACTED_BUCKET")?;
     let use_brotli = accepts_brotli(req.headers().get("Accept-Encoding")?.as_deref());
     let br_key = format!("world/area-packs/{name}.br");
-    let selected =
-        if use_brotli {
-            bucket.get(&br_key).execute().await.map_err(|error| {
-                worker::Error::RustError(format!("Failed to read from R2: {error}"))
-            })?
-        } else {
-            None
-        };
-    let (object, compressed) = match selected {
-        Some(object) => (object, true),
-        None => {
-            let key = format!("world/area-packs/{name}");
-            let object = bucket.get(&key).execute().await.map_err(|error| {
-                worker::Error::RustError(format!("Failed to read from R2: {error}"))
-            })?;
-            let Some(object) = object else {
-                let mut response = Response::error("Area pack not found.", 404)?;
-                response.headers_mut().set("Cache-Control", "no-store")?;
-                return Ok(response);
-            };
-            (object, false)
-        }
-    };
+    let raw_key = format!("world/area-packs/{name}");
 
+    if use_brotli {
+        if let Some(object) = get_area_pack_object(&bucket, &br_key).await? {
+            return serve_area_pack_object(object, true);
+        }
+    }
+
+    // Legacy raw object: served verbatim while it still exists.
+    if let Some(object) = get_area_pack_object(&bucket, &raw_key).await? {
+        return serve_area_pack_object(object, false);
+    }
+
+    // Single-copy storage: generate the identity representation from the
+    // precompressed object on the fly.
+    let Some(object) = get_area_pack_object(&bucket, &br_key).await? else {
+        let mut response = Response::error("Area pack not found.", 404)?;
+        response.headers_mut().set("Cache-Control", "no-store")?;
+        return Ok(response);
+    };
+    let bytes = object
+        .body()
+        .ok_or_else(|| worker::Error::RustError("Empty area-pack object body".into()))?
+        .bytes()
+        .await
+        .map_err(|error| {
+            worker::Error::RustError(format!("Failed to read object body: {error}"))
+        })?;
+    let decompressed = decompress_area_pack_bytes(&bytes)?;
+
+    let content_length = decompressed.len().to_string();
+    // Raw packs (or identity delivery of the decompressed bytes) are never
+    // Workers-encoded: the identity path must not be double-compressed either.
+    let mut response = Response::from_bytes(decompressed)?.with_encode_body(EncodeBody::Manual);
+    let headers = response.headers_mut();
+    headers.set("Content-Type", "application/octet-stream")?;
+    headers.set("Cache-Control", DAT_ASSET_CACHE_CONTROL)?;
+    headers.set("Vary", "Accept-Encoding")?;
+    headers.set("Content-Length", &content_length)?;
+    Ok(response)
+}
+
+async fn get_area_pack_object(
+    bucket: &worker::Bucket,
+    key: &str,
+) -> Result<Option<worker::Object>> {
+    bucket
+        .get(key)
+        .execute()
+        .await
+        .map_err(|error| {
+            worker::Error::RustError(format!("Failed to read from R2: {error}"))
+        })
+}
+
+/// Decompress a precompressed area pack. Kept as a pure function so it can be
+/// unit-tested natively.
+fn decompress_area_pack_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut decompressed = Vec::new();
+    brotli::BrotliDecompress(&mut std::io::Cursor::new(bytes), &mut decompressed).map_err(
+        |error| {
+            worker::Error::RustError(format!("Failed to decompress area pack: {error}"))
+        },
+    )?;
+    Ok(decompressed)
+}
+
+fn serve_area_pack_object(
+    object: worker::Object,
+    compressed: bool,
+) -> Result<Response> {
     let body = object
         .body()
         .ok_or_else(|| worker::Error::RustError("Empty area-pack object body".into()))?

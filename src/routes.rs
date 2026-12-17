@@ -1810,9 +1810,7 @@ async fn get_area_pack_object(
         .get(key)
         .execute()
         .await
-        .map_err(|error| {
-            worker::Error::RustError(format!("Failed to read from R2: {error}"))
-        })
+        .map_err(|error| worker::Error::RustError(format!("Failed to read from R2: {error}")))
 }
 
 /// Decompress a precompressed area pack. Kept as a pure function so it can be
@@ -1820,17 +1818,12 @@ async fn get_area_pack_object(
 fn decompress_area_pack_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut decompressed = Vec::new();
     brotli::BrotliDecompress(&mut std::io::Cursor::new(bytes), &mut decompressed).map_err(
-        |error| {
-            worker::Error::RustError(format!("Failed to decompress area pack: {error}"))
-        },
+        |error| worker::Error::RustError(format!("Failed to decompress area pack: {error}")),
     )?;
     Ok(decompressed)
 }
 
-fn serve_area_pack_object(
-    object: worker::Object,
-    compressed: bool,
-) -> Result<Response> {
+fn serve_area_pack_object(object: worker::Object, compressed: bool) -> Result<Response> {
     let body = object
         .body()
         .ok_or_else(|| worker::Error::RustError("Empty area-pack object body".into()))?
